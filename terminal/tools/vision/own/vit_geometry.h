@@ -46,6 +46,7 @@ struct VitGeometry {
     int merger_hidden = 0;            // mm.0's output width
 
     // tokens a patch grid gives: (w / merge) * (h / merge) for a w x h patch grid
+    bool video_pairs() const { return patch_taps == 2 && patch == 16 && align() == 32; }
     int align() const { return patch * merge; }   // image sides are multiples of this
 };
 
@@ -56,5 +57,9 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err);
 
 // True when the operations this geometry needs are all implemented; otherwise `why` says which one is not.
 bool vit_geometry_supported(const VitGeometry& g, std::string& why);
+
+// A still picture uses the sum of both taps. A video uses both taps in order per output channel.
+bool load_patch_weights(const Gguf& gg, const VitGeometry& g, std::vector<float>& still,
+                        std::vector<float>& video, std::string& err);
 
 }  // namespace strata_vit

@@ -752,7 +752,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   left in the context.
 - The `model` field is not matched against the loaded model, because one server serves one model and OpenAI clients often
   send names of their own. Only `GET /v1/models` says what is loaded.
-- One request at a time unless `"parallel": N` is set. Images only when set up with them. No video.
+- One request at a time unless `"parallel": N` is set. Images require vision. See [video clips with Qwen4](#video-clips-with-qwen4-35b-a3b).
 
 ### Context beyond 262K (rope scaling, experimental, off unless you pick it)
 
@@ -1252,6 +1252,32 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
 match llama.cpp's multimodal implementation token for token on our test images.
+
+### Video clips with Qwen4-35B-A3B
+
+The experimental GGUF path accepts one inline MP4 in a user message on `/v1/chat/completions`.
+Use a CUDA or HIP build with vision enabled and the matching mmproj. The picture reader can run on
+the GPU or CPU. Install FFmpeg and ffprobe on the server's PATH. Check for `video` in
+`architecture.input_modalities` on `/v1/models` once the engine has loaded. An on-demand reader can report video support before the first picture.
+
+```python
+import base64
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+clip = base64.b64encode(Path("clip.mp4").read_bytes()).decode()
+reply = client.chat.completions.create(model="strata", messages=[{"role": "user", "content": [
+    {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{clip}"}},
+    {"type": "text", "text": "What changes from the beginning to the end?"}]}])
+print(reply.choices[0].message.content)
+```
+
+Keep the clip within 60 seconds, 64 MiB before base64 encoding and 65,536 video packets.
+Strata checks the video timestamps against the reported duration. It samples two frames
+per second, spreading up to 32 frames across longer clips. It reads pairs of frames with a
+timestamp for each pair. The video can use up to 8,192 visual tokens and must fit the context
+alongside the text and any pictures. Audio is ignored. File paths and remote video URLs are unsupported.
 
 ---
 

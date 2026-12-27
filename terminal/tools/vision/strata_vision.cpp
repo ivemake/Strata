@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--mmproj") o.mmproj = next();
         else if (a == "--model") next();             // the text model: llama.cpp's reader needed its tokenizer, ours never tokenizes
+        else if (a == "--features") o.features = true;
         else if (a == "--gpu") o.gpu = true;
         else if (a == "--tower") {
             const std::string t = next();
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
             if (t == "mtmd") std::fprintf(stderr, "strata-vision: --tower mtmd is no longer read; Strata's picture reader runs\n");
         }
         else if (a == "-h" || a == "--help") {
-            std::printf("usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--version]\n");
+            std::printf("usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N] [--version] [--features]\n");
             return 0;
         }
         else if (a == "--version") {
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] [--max-tokens N] [--min-tokens N]\n");
         return 2;
     }
+    if (o.features) return strata_vit::own_reader_run(o);  // header only, before GPU checks and read-ahead
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
     // 150-260 expert slots less for the engine beside it).  Before anything reaches the CUDA runtime.
     if (!o.gpu) {

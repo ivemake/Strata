@@ -25,7 +25,8 @@ struct ImageU8 {
 
 struct PreparedImage {
     int w = 0, h = 0;               // the size the tower sees (multiples of patch * merge)
-    std::vector<float> chw;         // 3 * h * w, normalised, channel planes
+    std::vector<float> chw;         // 3 planes per frame, in temporal order
+    int frames = 1;
 };
 
 struct Size2 {

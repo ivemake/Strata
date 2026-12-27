@@ -121,4 +121,28 @@ bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
     return true;
 }
 
+bool load_patch_weights(const Gguf& gg, const VitGeometry& g, std::vector<float>& still,
+                        std::vector<float>& video, std::string& err) {
+    const size_t k = 3 * g.patch * g.patch;
+    auto read = [&](const char* name, std::vector<float>& tap) {
+        const auto* tensor = gg.tensor(name);
+        if (!tensor || tensor->nelem() != g.width * k) { err = std::string("invalid patch weights: ") + name; return false; }
+        tap.resize(g.width * k);
+        return gg.read_f32(*tensor, tap.data(), err);
+    };
+    if (!read("v.patch_embd.weight", still)) return false;
+    if (g.patch_taps == 1) return true;
+    std::vector<float> second;
+    if (!read("v.patch_embd.weight.1", second)) return false;
+    if (g.video_pairs()) {
+        video.resize(2 * still.size());
+        for (size_t i = 0; i < still.size(); i += k) {
+            std::copy_n(still.data() + i, k, video.data() + 2 * i);
+            std::copy_n(second.data() + i, k, video.data() + 2 * i + k);
+        }
+    }
+    for (size_t i = 0; i < still.size(); ++i) still[i] += second[i];
+    return true;
+}
+
 }  // namespace strata_vit

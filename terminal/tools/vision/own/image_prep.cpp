@@ -51,6 +51,7 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
     ImageU8 r;
     resize_pad_ceil(src, r, t);
+    out.frames = 1;
     out.w = t.w;
     out.h = t.h;
     const size_t n = (size_t) t.w * t.h;

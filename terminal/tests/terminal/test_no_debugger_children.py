@@ -161,7 +161,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
-    "serve/server.py": 8,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
+    "serve/server.py": 9,              # the engine, the picture reader and its feature probe (env from child_env / vision_env), the strata-device probe, before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
                                        # ldd on the HIP engine (which rocBLAS it loads: rocblas_library_dir, read-only, nothing of ours)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/images.py": 1,              # sd-cli (image_env)
@@ -198,6 +198,7 @@ STRATA_PROGRAMS = {
                                           # Inkling planner, #6662: read-only, nothing of ours)
 }
 OTHER_PROGRAMS = {
+    "serve/qwen4_video.py": 1,         # FFmpeg and ffprobe for inline MP4 input
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
     "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)

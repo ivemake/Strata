@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <sstream>
 
 namespace strata_vit {
 
@@ -57,6 +59,17 @@ int own_reader_run(const OwnReaderOptions& o) {
     std::string err;
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+    const char* sel = std::getenv("STRATA_VIT_CPU");
+    const bool reference = sel && std::strcmp(sel, "ref") == 0;
+    bool pairs = !o.gpu && !reference;
+#if defined(STRATA_VIT_CUDA) || defined(STRATA_VIT_HIP)
+    pairs = pairs || o.gpu;
+#endif
+    pairs = pairs && geo.video_pairs();
+    if (o.features) {
+        if (pairs) std::puts("encv");
+        return 0;
+    }
     int threads = o.threads;
     std::unique_ptr<VitRef> cpu;
     std::unique_ptr<VitCpu> fast;
@@ -79,8 +92,7 @@ int own_reader_run(const OwnReaderOptions& o) {
 #endif
     if (!o.gpu) {
         // the CPU path of the own tower is the fast tower (VitCpu); STRATA_VIT_CPU=ref selects the float32 reference (VitRef: the oracle, for tests)
-        const char* sel = std::getenv("STRATA_VIT_CPU");
-        if (!(sel && std::string(sel) == "ref")) {
+        if (!reference) {
             fast.reset(new VitCpu());
             if (!fast->load(gg, geo, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
         } else {
@@ -117,7 +129,7 @@ int own_reader_run(const OwnReaderOptions& o) {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
 #endif
-    std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+    std::printf("READY %d own%s\n", geo.out_dim, pairs ? " encv" : "");   // the third word names the reader (a server reads only the start: "READY")
     std::fflush(stdout);
 
     std::string line;
@@ -125,12 +137,29 @@ int own_reader_run(const OwnReaderOptions& o) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out;
-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        std::string second;
+        if (pairs && line.rfind("ENCV ", 0) == 0) {
+            std::istringstream paths(line.substr(5));
+            std::string extra;
+            if (!(paths >> img >> second >> out) || paths >> extra) {
+                std::printf("ERR expected: ENCV <first> <second> <output>\n"); std::fflush(stdout); continue;
+            }
+        } else if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = clock::now();
         ImageU8 src;
         PreparedImage prep;
         if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        if (!second.empty()) {
+            ImageU8 next;
+            PreparedImage other;
+            if (!image_load_file(second, next, err) || next.w != src.w || next.h != src.h ||
+                !prepare_image(next, geo, o.min_tokens, o.max_tokens, other, err) || other.w != prep.w || other.h != prep.h) {
+                std::printf("ERR invalid second video frame or mismatched grid\n"); std::fflush(stdout); continue;
+            }
+            prep.chw.insert(prep.chw.end(), other.chw.begin(), other.chw.end());
+            prep.frames = 2;
+        }
         const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
         if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {

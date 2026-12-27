@@ -453,6 +453,7 @@ uint16_t host_f32_to_f16(float f) {
 
 struct VitGpuImpl {
     VitGeometry g;
+    std::vector<float> video_host;
     int device = 0;
     cublasHandle_t blas = nullptr;
     std::vector<void*> allocs;      // every device allocation (weights and work buffers), freed in the destructor
@@ -460,6 +461,7 @@ struct VitGpuImpl {
     std::vector<void*> work;        // the work buffers (a prefix of allocs is weights, the rest are these)
     size_t n_weight_allocs = 0;
 
+    float* video_w = nullptr;
     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
@@ -687,6 +689,7 @@ struct VitGpuImpl {
 #if defined(STRATA_VIT_HIPBLASLT)
         lt_close();
 #endif
+        if (video_w) (void) cudaFree(video_w);
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
     }
@@ -979,16 +982,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 #endif
     // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
     {
-        const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
-        if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
-        std::vector<float> w0((size_t) t0->nelem()), w1;
-        if (!gg.read_f32(*t0, w0.data(), err)) return false;
-        if (g.patch_taps == 2) {
-            const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
-            w1.resize(w0.size());
-            if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
-            for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
-        }
+        std::vector<float> w0;
+        if (!load_patch_weights(gg, g, w0, m.video_host, err)) return false;
         if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
         if (cudaMemcpy(m.patch_w, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
     }
@@ -1037,6 +1032,9 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if ((img.frames != 1 && !(img.frames == 2 && g.video_pairs())) || img.chw.size() != (size_t) img.w * img.h * 3 * img.frames) {
+        err = "invalid frame data"; return false;
+    }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
@@ -1062,24 +1060,47 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         pt[i] += now - pmark;
         pmark = now;
     };
-    const int K0 = 3 * P * P;
+    const int planes = 3 * img.frames;
+    const int K0 = planes * P * P;
+    if (img.frames == 2 && !m.video_w) {
+        const auto& weights = m.video_host;
+        const size_t bytes = weights.size() * sizeof(float);
+        void* ptr = nullptr;
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess ||
+            cudaMemcpy(ptr, weights.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (ptr) (void) cudaFree(ptr);
+            (void) cudaGetLastError();
+            err = "cannot upload video patch weights";
+            return false;
+        }
+        m.video_w = (float*) ptr;
+        std::vector<float>().swap(m.video_host);
+        m.bytes += bytes;
+    }
+    DevW pw_w;
+    pw_w.p = img.frames == 2 ? m.video_w : m.patch_w;
+    pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
     {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
         std::vector<float> pm((size_t) N * K0);
         const size_t plane = (size_t) img.w * img.h;
         for (int t = 0; t < N; ++t) {
             const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
             float* a = &pm[(size_t) t * K0];
-            for (int c = 0; c < 3; ++c)
+            for (int c = 0; c < planes; ++c)
                 for (int ky = 0; ky < P; ++ky)
                     std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
         }
-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        // A pair can exceed d_ctx. Reuse its capacity in chunks without
+        // increasing the memory reserved at startup for image-only requests.
+        const int chunk = img.frames == 2 ? std::max(1, N / 2) : N;
+        for (int offset = 0; offset < N; offset += chunk) {
+            const int rows = std::min(chunk, N - offset);
+            if (cudaMemcpy(m.d_ctx, pm.data() + (size_t) offset * K0, (size_t) rows * K0 * sizeof(float),
+                           cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+            if (!offset) stage(0);
+            if (!m.gemm(pw_w, m.d_ctx, rows, m.d_x + (size_t) offset * D, CUDA_R_32F, err)) return false;
+        }
     }
-    stage(0);
-    // patch embedding (float32 GEMM), then bias + position
-    DevW pw_w;
-    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
-    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
     k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
     if (!sync_err("patch embedding")) return false;
     stage(1);

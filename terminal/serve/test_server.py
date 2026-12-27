@@ -8994,6 +8994,17 @@ class ContentShape(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
+    def test_qwen4_video_is_never_silently_discarded(self):
+        with mock.patch.object(self.svc, "family", "qwen4"):
+            for stream in (False, True):
+                parts = [{"type": "text", "text": "Describe the clip."},
+                         {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]
+                status, body = self.post("/v1/chat/completions", {"model": "x", "stream": stream,
+                    "messages": [{"role": "user", "content": parts}]})
+                self.assertEqual(status, 400, body)
+                self.assertIn("video", body["error"]["message"])
+                self.assertNotIn("base64", body["error"]["message"])
+
     def test_scalar_content_is_a_400_naming_the_field(self):
         for path in ("/v1/chat/completions", "/v1/messages"):
             for bad in (5, 5.5, True):

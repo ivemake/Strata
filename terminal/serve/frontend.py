@@ -27,7 +27,9 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
+from typing import Literal
 
 import jinja2
 import jinja2.ext
@@ -526,10 +528,9 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
-def _parts_of(content):
-    """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
-    template's list form - text items and image items, in order - whose image items carry their source."""
-    if not _has_image(content):
+def _parts_of(content, *, video=False):
+    """Keep plain text as a string. Preserve text and media order for multimodal messages."""
+    if not video and not _has_image(content):
         return _text_of(content)
     items = []
     for part in content:
@@ -537,6 +538,9 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif video and part.get("type") == "video_url":
+            value = part.get("video_url")
+            items.append({"type": "video", "source": value.get("url") if isinstance(value, dict) else value})
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -1009,18 +1013,55 @@ def custom_template_kwargs(ctk: dict) -> dict:
             and isinstance(v, (bool, int, float, str))}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def join_qwen4_text(message):
+    """Join adjacent text as the Qwen4 template does, before escaping literal control tokens."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    items = []
+    for text, run in groupby(content, key=lambda p: isinstance(p, dict) and p.get("type") == "text"):
+        if text:
+            items.append({"type": "text", "text": _text_of(run)})
+        else:
+            items.extend(run)
+    return dict(message, content=items)
+
+
+def _user_video(content, path, role, policy, seen):
+    """Reject unsupported video explicitly so a text-only answer cannot hide a dropped clip."""
+    if policy == "ignore" or not isinstance(content, list):
+        return False
+    found = False
+    for j, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") not in ("video_url", "video"):
+            continue
+        if policy == "reject":
+            raise ValueError(f"{path}[{j}]: video is only supported on /v1/chat/completions")
+        if role != "user" or part["type"] != "video_url" or seen or found:
+            raise ValueError(f"{path}[{j}]: expected one user video_url per request")
+        found = True
+    return found
+
+
+def openai_to_messages(req: dict, *, video_policy: Literal["ignore", "reject", "inline"] = "ignore"
+                       ) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
+    seen_video = False
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
             role = "system"
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
-        content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
-        out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
+        kinds = TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS
+        path = f"messages[{i}].content"
+        video = _user_video(m.get("content"), path, role, video_policy, seen_video)
+        if video:
+            seen_video = True
+            kinds += ("video_url",)
+        content = _check_parts(m.get("content"), path, kinds)
+        out = {"role": role, "content": _parts_of(content, video=video) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):

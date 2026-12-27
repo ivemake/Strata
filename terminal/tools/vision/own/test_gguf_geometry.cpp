@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
     // --- 1. a file with every value kind and the four tensor types ---
     {
         W w;
-        w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(4);   // tensors
+        w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(6);   // tensors
         w.put<uint64_t>(9);                                          // keys
         auto kv_u32 = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
         kv_u32("a.u32", 7);
@@ -137,6 +137,9 @@ int main(int argc, char** argv) {
         dir("t.f16", {4}, GT_F16, 8);
         dir("t.bf16", {4}, GT_BF16, 8);
         dir("t.q8", {32, 2}, GT_Q8_0, 68);
+        constexpr int k = 3 * 16 * 16;
+        for (const char* name : {"v.patch_embd.weight", "v.patch_embd.weight.1"})
+            dir(name, {16, 16, 3, 2}, GT_F32, 2 * k * sizeof(float));
         while (w.b.size() % 32) w.b.push_back(0);
         auto pad = [&]() { while (w.b.size() % 32) w.b.push_back(0); };
         const float f[4] = {1.0f, -2.0f, 0.25f, 3.5f};
@@ -150,6 +153,8 @@ int main(int argc, char** argv) {
             for (int j = 0; j < 32; ++j) w.put<int8_t>((int8_t) (j - 16));
         }
         pad();
+        // Distinct values for each tap, output channel and patch element.
+        for (int i = 0; i < 4 * k; ++i) w.put<float>((float) i);
         FILE* fp = std::fopen(tmp.c_str(), "wb");
         CHECK(fp != nullptr);
         if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
@@ -172,7 +177,19 @@ int main(int argc, char** argv) {
         CHECK(g.get_int_array("a.arr_b", ai) && ai.size() == 4 && ai[1] == 1 && ai[3] == 0);
         CHECK(!g.get_int_array("a.arr_f", ai));
         CHECK(!g.get_int_array("a.arr_s", ai));
-        CHECK(g.tensors().size() == 4);
+        CHECK(g.tensors().size() == 6);
+        VitGeometry geo;
+        geo.width = 2; geo.patch = 16; geo.merge = 2; geo.patch_taps = 2;
+        std::vector<float> still, video;
+        CHECK(load_patch_weights(g, geo, still, video, err));
+        CHECK(still.size() == 2 * k && video.size() == 4 * k);
+        if (still.size() == 2 * k && video.size() == 4 * k) {
+            for (int i = 0; i < 2 * k; ++i) {
+                const int offset = (i / k) * 2 * k + i % k;
+                CHECK(video[offset] == i && video[offset + k] == 2 * k + i);
+                CHECK(still[i] == 2 * k + 2 * i);
+            }
+        }
         const GgufTensorInfo* t = g.tensor("t.f16");
         CHECK(t && t->nbytes == 8 && t->ne.size() == 1 && t->ne[0] == 4);
         float v[64];

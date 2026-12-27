@@ -61,11 +61,14 @@ class RunningReader(unittest.TestCase):
 
     READER = (
         "import os, sys\n"
-        "print('READY fake reader', flush=True)\n"
+        "print('READY 2048 own encv', flush=True)\n"
         "for line in sys.stdin:\n"
         "    p = line.split()\n"
         "    if p[:1] == ['QUIT']:\n"
         "        break\n"
+        "    if p[:1] == ['ENCV'] and len(p) == 4:\n"
+        "        open(p[3], 'wb').write(open(p[1], 'rb').read() + open(p[2], 'rb').read())\n"
+        "        print('OK 7', flush=True)\n"
         "    if p[:1] == ['ENC'] and len(p) == 3:\n"
         "        if os.path.exists(p[1]):\n"
         "            open(p[2], 'wb').write(b'sve')\n"
@@ -97,11 +100,22 @@ class RunningReader(unittest.TestCase):
         v.dir = self.tmp / "strata-vision-running"
         v.dir.mkdir()
         v.cache = {}
-        v.lock = threading.Lock()
+        v.lock = threading.RLock()  # Vision.encode can call restart while holding the reader lock
         v.max_tokens = 0
         v.proc = None
         v.stopped = True
         return v
+
+    def test_video_pair_after_reader_directory_removed(self):
+        v = self._start()
+        shutil.rmtree(v.dir)
+        pair = server.qwen4_video.Pair(b"frame1", b"frame2")
+        with mock.patch.object(server, "popen", self.popen):
+            out, count = v.encode(pair)
+        self.assertEqual((out.read_bytes(), count), (b"frame1frame2", 7))
+        self.assertEqual(list(v.dir.iterdir()), [out])
+        self.assertTrue(v.all_cached([pair]))
+        self.assertFalse(v.all_cached([server.qwen4_video.Pair(pair.second, pair.first)]))
 
     def test_a_picture_is_read_after_the_folder_of_a_running_reader_returns(self):
         v = self._start()

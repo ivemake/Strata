@@ -22022,7 +22022,10 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        // "holdb": the --batch slots end at the hold too. "video_pairs": one SVE1 per timestamp.
+        const bool video_pairs = o.vision && std::strcmp(strata::core::kGeometryName, "q4_lite") == 0;
+        if (video_pairs) std::printf("READY %lld stop hold holdb video_pairs\n", (long long) o.max_context);
+        else std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -22188,6 +22191,9 @@ int main(int argc, char** argv) {
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        // Each timestamped temporal pair is one spatial grid. Keep the actual
+        // pad ids in the prompt for PLE, overriding only the embedding rows.
+        constexpr int64_t kVideoPad = 248057;
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -27534,16 +27540,18 @@ int main(int argc, char** argv) {
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
+                    int64_t remaining = n;
                     while (f && ve.empty()) {
                         int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                        const size_t got = std::fread(hdr, 1, sizeof hdr, f);
+                        if (!got && std::feof(f)) break;
+                        if (got != sizeof hdr || hdr[1] > remaining || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
+                        remaining -= hdr[1];
                         const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
@@ -27552,10 +27560,23 @@ int main(int argc, char** argv) {
                     if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
                     size_t k = 0;
+                    int64_t video_nx = 0, video_ny = 0;
                     while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+                        const int64_t pad = ids[(size_t) i];
+                        if (pad != kImagePad && !(video_pairs && pad == kVideoPad)) { put(i, p, p, p); ++p; ++i; continue; }
                         if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                         const Img& im = imgs[k++];
+                        if (pad == kVideoPad) {
+                            if (i == 0 || ids[(size_t) i - 1] != 248053 || i + im.n >= n ||
+                                ids[(size_t) (i + im.n)] != 248054) {
+                                ve = "invalid video span or embedding count"; break;
+                            }
+                            if (video_nx && (video_nx != im.nx || video_ny != im.ny)) {
+                                ve = "video frames have different grids"; break;
+                            }
+                            video_nx = im.nx;
+                            video_ny = im.ny;
+                        }
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
@@ -27566,8 +27587,9 @@ int main(int argc, char** argv) {
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                            if (i + j >= n || ids[(size_t) (i + j)] != pad)
+                                ve = pad == kVideoPad ? "video embedding count does not match video tokens" :
+                                     "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                                      " rows but fewer <|image_pad|> tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
