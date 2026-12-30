@@ -1221,6 +1221,8 @@ every turn, is encoded once.
 | Setting | Effect |
 | --- | --- |
 | `--vision-tokens N` at setup, or `"max_tokens"` | The most tokens a picture becomes. More keep more detail (small text, charts) and take longer, on the CPU most of all. A setup run again keeps the value. |
+| `"video_fps": 2` | How many frames per second to sample from a Qwen4 video. Use a positive number. The default is 2. Use 0.5 for one frame every two seconds. |
+| `"video_max_frames": 32` | The most frames to sample per Qwen4 video. Use a whole number from 1 to 256. The default is 32. |
 | `"min_tokens": N` | Scales a small picture up to at least N tokens (passed to the encoder as `--min-tokens`). Qwen-VL grounding tasks want at least 1,024. A larger minimum changes image answers and costs encode time. |
 | `"mmproj"` | Points to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0`): 590 MiB against 865 MiB, about 280 MiB less encoder RAM, and it can encode faster on the CPU. **Recommended for `--vision cpu`.** Embedding cosine against BF16 is 0.997-0.999. Setup downloads the BF16 file and keeps a file of your own that still exists. |
 | `"cuda_device": N` | Runs the encoder on a spare card (numbered like `nvidia-smi`). Lower `--vram-reserve-mib` in `"args"` to 700 as well. The card needs code in the ready-made encoder (RTX 20/30/40/50). |
@@ -1274,8 +1276,14 @@ print(reply.choices[0].message.content)
 ```
 
 Keep the clip within 60 seconds, 64 MiB before base64 encoding and 65,536 video packets.
-Strata checks the video timestamps against the reported duration. It samples two frames
-per second, spreading up to 32 frames across longer clips. It reads pairs of frames with a
+Strata checks the video timestamps against the reported duration. By default it samples two frames
+per second. When that would exceed 32 frames, Strata lowers the sampling rate to cover
+the whole clip. You can change both defaults with `video_fps` and `video_max_frames` in
+the `vision` section. More frames can reduce the resolution of each frame.
+If you set `min_tokens`, it applies to each pair of frames. For example, a minimum
+of 256 tokens leaves room for at most 32 pairs (64 frames). The reader rounds both
+dimensions up when enlarging frames, so fewer pairs may fit.
+Strata reads pairs of frames with a
 timestamp for each pair. The video can use up to 8,192 visual tokens and must fit the context
 alongside the text and any pictures. Audio is ignored. File paths and remote video URLs are unsupported.
 

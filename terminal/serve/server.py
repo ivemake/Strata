@@ -3938,6 +3938,13 @@ class Vision:
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+        self.video_fps = cfg.get("video_fps", qwen4_video.DEFAULT_FPS)
+        self.video_max_frames = cfg.get("video_max_frames", qwen4_video.DEFAULT_MAX_FRAMES)
+        self.min_tokens = int(cfg.get("min_tokens") or 0)
+        if type(self.video_fps) not in (int, float) or not 0 < self.video_fps < math.inf:
+            raise ValueError("vision.video_fps must be a positive finite number")
+        if type(self.video_max_frames) is not int or not 1 <= self.video_max_frames <= qwen4_video.FRAME_LIMIT:
+            raise ValueError(f"vision.video_max_frames must be an integer from 1 to {qwen4_video.FRAME_LIMIT}")
         args = self.reader_args(cfg)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
@@ -6097,7 +6104,9 @@ class Service:
                 if isinstance(part, dict) and part.get("type") == "video":
                     if not self.has_video(probe=True):
                         raise ValueError("video requires Qwen4 GGUF with vision, updated binaries, FFmpeg and ffprobe")
-                    return qwen4_video.decode(part["source"], self.vision.max_tokens, cancel)
+                    return qwen4_video.decode(
+                        part["source"], self.vision.max_tokens, cancel, sample_fps=self.vision.video_fps,
+                        max_frames=self.vision.video_max_frames, min_tokens=self.vision.min_tokens)
         return ()
 
     def has_video(self, *, probe=False) -> bool:

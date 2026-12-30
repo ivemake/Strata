@@ -8,12 +8,18 @@ import subprocess
 import tempfile
 import threading
 import time
+from ctypes import c_float
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 from serve.server_parts.engines import ClientGone
 from serve.server_parts.http_api import BadBody
 
+DEFAULT_FPS = 2.0
+DEFAULT_MAX_FRAMES = 32
+FRAME_LIMIT = 256  # Bound the number of temporary PNGs and frame pairs.
+MAX_SECONDS = 60
 MAX_BYTES = 64 << 20
 MAX_TOKENS = 8192
 MAX_PACKETS = 65536  # Bound ffprobe output even for files with many tiny samples.
@@ -62,17 +68,17 @@ def _run(args, cancel):
         return output
 
 
-def decode(url, limit, cancel):
+def decode(url, limit, cancel, *, sample_fps=DEFAULT_FPS, max_frames=DEFAULT_MAX_FRAMES, min_tokens=0):
     while cancel is None or not cancel.is_set():
         if _decoder.acquire(timeout=0.1):
             try:
-                return _decode(url, limit, cancel)
+                return _decode(url, limit, cancel, sample_fps, max_frames, min_tokens)
             finally:
                 _decoder.release()
     raise ClientGone()
 
 
-def _decode(url, limit, cancel):
+def _decode(url, limit, cancel, sample_fps, max_frames, min_tokens):
     prefix = "data:video/mp4;base64,"
     if not isinstance(url, str) or not url.startswith(prefix):
         raise ValueError("video_url requires an inline data:video/mp4;base64 URL")
@@ -94,20 +100,25 @@ def _decode(url, limit, cancel):
             source = ["-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-max_pixels", str(4096 * 2160),
                       "-enable_drefs", "0", "-threads", "1", "-i", str(clip)]
             w, h, duration, span, interval = _probe(source, cancel)
-            count, fps, vf = _sampling(w, h, duration, limit)
+            count, fps, vf, nx, ny = _sampling(w, h, duration, limit, sample_fps, max_frames)
+            tokens = _pair_tokens(nx, ny, min_tokens)
+            # A stream-copy edit can drop one sample. Reject only if even that won't fit.
+            _check_budget(max(1, count - 1), tokens, min_tokens)
             _run(["ffmpeg", "-nostdin", "-filter_threads", "1", *source, "-map", "0:V:0", "-an", "-sn",
                   "-vf", vf, "-frames:v", str(count), "-threads", "1", "-pix_fmt", "rgb24",
                   str(Path(tmp) / "%03d.png")], cancel)
-            frames = [p.read_bytes() for p in sorted(Path(tmp).glob("*.png"))]
+            paths = sorted(Path(tmp).glob("*.png"))
             # An edit can end exactly on the last sampling boundary even when
             # the MP4 duration extends slightly beyond it. Use the actual samples.
-            if len(frames) != count:
+            if len(paths) != count:
                 boundary = (count - 1) / fps
                 tolerance = min(0.25, interval)
-                if (not frames or len(frames) != count - 1 or duration - boundary > tolerance
+                if (not paths or len(paths) != count - 1 or duration - boundary > tolerance
                         or abs(span + interval - boundary) > tolerance):
                     raise ValueError("incomplete video or inconsistent video duration")
-                count = len(frames)
+                count = len(paths)
+            _check_budget(count, tokens, min_tokens)
+            frames = [p.read_bytes() for p in paths]
     except OSError as e:
         raise ValueError("cannot read video with FFmpeg and ffprobe") from e
     pairs = []
@@ -120,7 +131,7 @@ def _decode(url, limit, cancel):
 def _probe(source, cancel):
     raw = _run(["ffprobe", "-select_streams", "V:0", "-read_intervals", f"%+#{MAX_PACKETS + 1}",
                 "-show_entries", "packet=pts_time,duration_time,flags:"
-                "stream=width,height,duration,sample_aspect_ratio:stream_side_data=rotation",
+                "stream=width,height,duration_ts,time_base,sample_aspect_ratio:stream_side_data=rotation",
                 "-of", "json", *source], cancel)
     try:
         probe = json.loads(raw)
@@ -129,13 +140,15 @@ def _probe(source, cancel):
         # Presentation order can differ from packet order. Ignore samples discarded by MP4 edits.
         samples = [(float(p["pts_time"]), float(p.get("duration_time", 0)))
                    for p in packets if "D" not in p.get("flags", "")]
-        w, h, duration = int(stream["width"]), int(stream["height"]), float(stream["duration"])
+        w, h = int(stream["width"]), int(stream["height"])
+        # ffprobe rounds duration to microseconds, which can add a frame when we round up.
+        duration = int(stream["duration_ts"]) * Fraction(stream["time_base"])
         sar = stream.get("sample_aspect_ratio", "1:1")
         a, b = map(int, sar.split(":")) if sar != "N/A" else (1, 1)
         rotated = any(int(item.get("rotation", 0)) % 180 == 90 for item in stream.get("side_data_list", []))
-    except (KeyError, IndexError, TypeError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
         raise ValueError("cannot read the video dimensions or duration") from None
-    if not 0 < duration <= 60 or min(w, h) <= 0 or max(w, h) > 8192 or w * h > 4096 * 2160:
+    if not 0 < duration <= MAX_SECONDS or min(w, h) <= 0 or max(w, h) > 8192 or w * h > 4096 * 2160:
         raise ValueError("video must be at most 60 seconds and 8,847,360 pixels per frame")
     # -frames:v stops at the requested count even if the stream duration omits a long gap.
     if len(packets) > MAX_PACKETS:
@@ -147,7 +160,7 @@ def _probe(source, cancel):
     # Stream-copy cuts can retain a future reference frame past the edit.
     span = last - start
     slack = min(0.25, 3 * duration / len(samples))
-    if span > min(60, duration + slack):
+    if span > min(MAX_SECONDS, duration + slack):
         raise ValueError("incomplete video or inconsistent video duration")
     # The reader ignores pixel aspect metadata. Fit the displayed picture in square pixels.
     if a > 0 and b > 0:
@@ -157,9 +170,13 @@ def _probe(source, cancel):
     return w, h, duration, span, interval
 
 
-def _sampling(w, h, duration, limit):
-    count = min(32, math.ceil(duration * 2))
-    fps = min(2, count / duration)
+def _sampling(w, h, duration, limit, sample_fps, max_frames):
+    # Recover rates like 24000/1001 before ceil turns float rounding into an extra frame.
+    sample_fps = Fraction(sample_fps).limit_denominator()
+    # Even the longest clip gets just its first frame below this rate. FFmpeg can round tiny rates to zero.
+    sample_fps = max(Fraction(1, MAX_SECONDS), sample_fps)
+    count = min(max_frames, math.ceil(duration * sample_fps))
+    fps = float(min(sample_fps, count / duration))
     budget = min(limit or MAX_TOKENS, MAX_TOKENS // ((count + 1) // 2))
     scale = min(1, math.sqrt(budget * 1024 / (w * h)))
     nx, ny = max(1, int(w * scale / 32)), max(1, int(h * scale / 32))
@@ -170,11 +187,33 @@ def _sampling(w, h, duration, limit):
     # Sample from the first video frame even when an audio track starts earlier.
     vf = (f"setpts=PTS-STARTPTS,fps={fps:.12g}:start_time=0:round=up,scale={sw}:{sh}:flags=bicubic,"
           f"setsar=1,pad={32 * nx}:{32 * ny}:(ow-iw)/2:(oh-ih)/2")
-    return count, fps, vf
+    return count, fps, vf, nx, ny
+
+
+def _pair_tokens(nx, ny, min_tokens):
+    # Match smart_resize in image_resize.cpp. The input is already aligned to 32 pixels.
+    if nx * ny >= min_tokens:
+        return nx * ny
+    # Keep the reader's float32 rounding at exact grid boundaries.
+    scale = c_float(math.sqrt(c_float(min_tokens / (nx * ny)).value)).value
+    return math.ceil(c_float(nx * scale).value) * math.ceil(c_float(ny * scale).value)
+
+
+def _check_budget(count, tokens, min_tokens):
+    pair_count = (count + 1) // 2
+    if pair_count * tokens > MAX_TOKENS:
+        raise ValueError(f"{pair_count} video pairs at {tokens} tokens each (vision.min_tokens={min_tokens}) "
+                         f"exceed {MAX_TOKENS} visual tokens. Lower vision.min_tokens, "
+                         "vision.video_fps or vision.video_max_frames.")
 
 
 def expand(messages, pairs):
     """Render one timestamp per pair and collect all media in prompt order."""
+    # Keep the default tenths unless two pairs would share a timestamp.
+    for precision in range(1, 10):
+        timestamps = [f"<{t:.{precision}f} seconds>" for t, _ in pairs]
+        if len(set(timestamps)) == len(pairs):
+            break
     result, media = [], []
     for msg in messages:
         if isinstance(msg.get("content"), list):
@@ -182,8 +221,8 @@ def expand(messages, pairs):
             for part in msg["content"]:
                 if part["type"] == "video":
                     # Qwen4VLProcessor c93e56b uses the midpoint of each pair.
-                    for timestamp, pair in pairs:
-                        items.extend([{"type": "text", "text": f"<{timestamp:.1f} seconds>"}, {"type": "video"}])
+                    for timestamp, (_, pair) in zip(timestamps, pairs):
+                        items.extend([{"type": "text", "text": timestamp}, {"type": "video"}])
                         media.append(pair)
                 else:
                     items.append(part)

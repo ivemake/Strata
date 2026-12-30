@@ -62,8 +62,8 @@ class VideoTests(unittest.TestCase):
 
     def test_trim_ending_on_sample_boundary(self):
         # A 24 fps stream-copy edit reports 2.517 s but the last frame ends at 2.5 s.
-        def decode_trim(duration, frames):
-            probe = {"streams": [{"width": 96, "height": 96, "duration": duration}],
+        def decode_trim(duration, frames, **settings):
+            probe = {"streams": [{"width": 96, "height": 96, "duration_ts": round(duration * 1000), "time_base": "1/1000"}],
                      "packets": [{"pts_time": i / 24, "duration_time": 1 / 24} for i in range(60)]}
 
             def run(args, cancel):
@@ -73,11 +73,15 @@ class VideoTests(unittest.TestCase):
                     Path(args[-1] % (i + 1)).write_bytes(bytes([i]))
 
             with mock.patch.object(video, "_run", side_effect=run):
-                return video.decode(PREFIX + "AAAAAGZ0eXA=", 300, None)
+                return video.decode(PREFIX + "AAAAAGZ0eXA=", 300, None, **settings)
 
         pairs = decode_trim(2.517, 5)
         self.assertEqual([ts for ts, _ in pairs], [0.25, 1.25, 2.0])
         self.assertEqual(pairs[-1][1], video.Pair(bytes([4]), bytes([4])))
+        # At 4 fps only the trimmed result fits (5 pairs instead of 6).
+        self.assertEqual(len(decode_trim(2.517, 10, sample_fps=4, min_tokens=1600)), 5)
+        with self.assertRaisesRegex(ValueError, "6 video pairs"):
+            decode_trim(2.517, 11, sample_fps=4, min_tokens=1600)
         for duration, frames in ((2.517, 4), (2.9, 5), (2.517, 0)):
             with self.subTest(duration=duration, frames=frames), self.assertRaisesRegex(ValueError, "incomplete"):
                 decode_trim(duration, frames)
@@ -87,9 +91,17 @@ class VideoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"messages\[0\].content\[0\].*chat/completions"):
             openai_to_messages(req, video_policy="reject")
 
+    def test_invalid_video_settings(self):
+        for key, values in (("video_fps", [0, -1, True, "2", float("inf"), float("nan")]),
+                            ("video_max_frames", [0, -1, True, 1.5, video.FRAME_LIMIT + 1])):
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    Vision({key: value})
+
     def test_on_demand_discovery(self):
         reader = Vision(dict(exe="reader", mmproj="m.gguf", model="unused", elastic=True))
         self.addCleanup(reader.shutdown)
+        self.assertEqual((reader.video_fps, reader.video_max_frames), (2.0, 32))
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate(TEMPLATE), vision=reader)
         svc.family, svc.video_gguf, svc.engine.can_video = "qwen4", True, True
@@ -135,6 +147,9 @@ class PromptTests(unittest.TestCase):
             batch = staticmethod(contextlib.nullcontext)
             can_video = True
             max_tokens = 300
+            min_tokens = 0
+            video_fps = 0.5
+            video_max_frames = 5
 
             def __init__(self, path):
                 self.dir = Path(path)
@@ -176,12 +191,20 @@ class PromptTests(unittest.TestCase):
         parts = [{"type": "image_url", "image_url": {"url": "one.png"}}, self.clip,
                  {"type": "image_url", "image_url": {"url": "two.png"}}]
         ids, _, _ = self.svc.prepare(*messages(parts))
+        self.decode.assert_called_once_with(PREFIX, 300, None, sample_fps=0.5, max_frames=5, min_tokens=0)
         self.assertEqual(self.reader.sources, ["one.png", self.first, self.second, "two.png"])
         self.assertEqual(self.svc.embeddings.path.read_bytes(), bytes(range(4)))
         self.assertEqual(ids.count(video.PAD), 4)
         for timestamp in ("0.2", "1.2"):
             self.assertIn(f"<{timestamp} seconds><|vision_start|>" + "<|video_pad|>" * 2 +
                           "<|vision_end|>", self.svc.tok.decode(ids))
+
+    def test_high_rate_timestamps(self):
+        self.decode.return_value = [((i + 0.5) / 30, self.first) for i in range(0, 30, 2)]
+        ids, _, _ = self.svc.prepare(*messages([self.clip]))
+        prompt = self.svc.tok.decode(ids)
+        for t, _ in self.decode.return_value:
+            self.assertIn(f"<{t:.2f} seconds>", prompt)
 
     def test_literal_video_tags(self):
         parts = [{"type": "image_url", "image_url": {"url": "one.png"}},
@@ -250,7 +273,7 @@ class ClipTests(unittest.TestCase):
     def test_underreported_duration(self):
         # A long gap before the last presentation timestamp must not silently truncate the clip.
         for end in (8.96, 68.96):
-            probe = {"streams": [{"width": 96, "height": 96, "duration": "1.066667"}],
+            probe = {"streams": [{"width": 96, "height": 96, "duration_ts": 32, "time_base": "1/30"}],
                      "packets": [{"pts_time": str(t)} for t in (4, 4.5, end - 0.03, end)]}
             with self.subTest(end=end), mock.patch.object(video, "_run", return_value=json.dumps(probe).encode()) as run:
                 with self.assertRaisesRegex(ValueError, "inconsistent video duration"):
@@ -261,6 +284,49 @@ class ClipTests(unittest.TestCase):
         clip = self.clip(1, "testsrc=size=192x96:rate=10,setsar=1/2")
         frame = video.decode(clip, 300, None)[0][1].first
         self.assertEqual(struct.unpack_from(">II", frame, 16), (96, 96))
+
+    def test_custom_sampling(self):
+        clip = self.clip(8)
+        pairs = video.decode(clip, 300, None, sample_fps=1e-20)
+        self.assertEqual([t for t, _ in pairs], [0.0])
+        pairs = video.decode(clip, 300, None, sample_fps=0.5)
+        self.assertEqual([t for t, _ in pairs], [1.0, 5.0])
+        pairs = video.decode(clip, 300, None, max_frames=3)
+        self.assertEqual([t for t, _ in pairs], [4 / 3, 16 / 3])
+        self.assertEqual(pairs[-1][1].first, pairs[-1][1].second)
+
+    def test_frame_budget_uses_exact_duration_and_rate(self):
+        # Rounding up either the duration or the frame rate can budget for a 33rd pair.
+        for rate, fps in (("24", 24), ("24000/1001", 24000 / 1001)):
+            with self.subTest(rate=rate):
+                clip = self.clip(64 / fps, f"color=size=672x384:rate={rate}")
+                pairs = video.decode(clip, 300, None, sample_fps=fps, max_frames=256, min_tokens=252)
+                self.assertEqual(len(pairs), 32)
+                self.assertEqual(struct.unpack_from(">II", pairs[0][1].first, 16), (672, 384))
+
+    def test_video_minimum_checked_before_decoding(self):
+        # A 21 x 12 grid grows to 22 x 13 when the reader applies a 256-token minimum.
+        clip = self.clip(32, "color=size=672x384:rate=2")
+        with mock.patch.object(video, "_run", wraps=video._run) as run:
+            with self.assertRaisesRegex(ValueError, "32 video pairs at 286 tokens each.*min_tokens=256"):
+                video.decode(clip, 300, None, max_frames=64, min_tokens=256)
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], ["ffprobe"])
+        square = self.clip(32, "color=size=96x96:rate=2")
+        self.assertEqual(len(video.decode(square, 300, None, max_frames=64, min_tokens=256)), 32)
+        with self.assertRaisesRegex(ValueError, "64 video pairs.*min_tokens=256"):
+            video.decode(square, 300, None, sample_fps=4, max_frames=128, min_tokens=256)
+
+    def test_sampling_from_run_config(self):
+        reader = Vision(dict(exe="reader", mmproj="m.gguf", model="unused", elastic=True,
+                             video_fps=5, video_max_frames=40))
+        self.addCleanup(reader.shutdown)
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate(TEMPLATE), vision=reader)
+        svc.family, svc.video_gguf, svc.engine.can_video, reader.can_video = "qwen4", True, True, True
+        history, _, _ = messages([{"type": "video_url", "video_url": {"url": self.clip(8)}}])
+        pairs = svc.decode_video(history, None)
+        self.assertEqual(len(pairs), 20)
+        self.assertEqual(pairs[-1][0], 7.7)
 
     def test_sampling(self):
         pairs = video.decode(self.clip(1.5), 300, None)
